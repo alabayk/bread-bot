@@ -1,7 +1,7 @@
 import os
 import json
 import logging
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Dict, List, Tuple
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, User
@@ -11,7 +11,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.enums import ParseMode  # ✅ ИСПРАВЛЕНО: добавлен импорт ParseMode
+from aiogram.enums import ParseMode
 
 # ==================== КОНФИГУРАЦИЯ ====================
 
@@ -24,49 +24,35 @@ logger = logging.getLogger(__name__)
 # Имена файлов
 ADMIN_FILE = "admin.txt"
 BREAD_FILE = "bread.txt"
-SLOTS_FILE = "slots.json"
-ORDERS_FILE = "orders.json"
+SLOTS_FILE = "slots.json"  # Автогенерация — не редактировать вручную
+ORDERS_FILE = "orders.json"  # Автогенерация — не редактировать вручную
 
 
 # ==================== ЗАГРУЗКА КОНФИГУРАЦИИ ====================
 
 def load_admin_config() -> Dict:
-    """Безопасная загрузка настроек админа из INI-подобного формата"""
-    config = {"BOT_TOKEN": "", "ADMIN_IDS": [], "ADMIN_GROUP_ID": None}
+    """Загрузка токена и админов из admin.txt"""
+    config = {"BOT_TOKEN": "", "ADMIN_IDS": []}
 
     if not os.path.exists(ADMIN_FILE):
-        logger.error(f"Файл {ADMIN_FILE} не найден! Создайте его по инструкции.")
-        raise FileNotFoundError(f"{ADMIN_FILE} не существует")
+        raise FileNotFoundError(f"Файл {ADMIN_FILE} не найден. Создайте его по инструкции.")
 
     try:
         with open(ADMIN_FILE, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f, 1):
+            for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                if "=" not in line:
-                    logger.warning(f"{ADMIN_FILE}:{line_num} — пропущена строка без '=': {line}")
-                    continue
-
-                key, value = line.split("=", 1)
-                key, value = key.strip(), value.strip()
-
-                if key == "BOT_TOKEN":
-                    config["BOT_TOKEN"] = value
-                elif key == "ADMIN_IDS":
-                    ids = []
-                    for part in value.split(","):
-                        part = part.strip()
-                        if part.isdigit() or (part.startswith("-") and part[1:].isdigit()):
-                            ids.append(int(part))
-                        else:
-                            logger.warning(f"{ADMIN_FILE}:{line_num} — некорректный ID: {part}")
-                    config["ADMIN_IDS"] = ids
-                elif key == "ADMIN_GROUP_ID":
-                    if value.lstrip("-").isdigit():
-                        config["ADMIN_GROUP_ID"] = int(value)
-                    else:
-                        logger.warning(f"{ADMIN_FILE}:{line_num} — некорректный GROUP_ID: {value}")
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    key, value = key.strip(), value.strip()
+                    if key == "BOT_TOKEN":
+                        config["BOT_TOKEN"] = value
+                    elif key == "ADMIN_IDS":
+                        config["ADMIN_IDS"] = [
+                            int(x.strip()) for x in value.split(",")
+                            if x.strip().isdigit()
+                        ]
 
         if not config["BOT_TOKEN"]:
             raise ValueError("BOT_TOKEN не указан в admin.txt")
@@ -82,11 +68,11 @@ def load_admin_config() -> Dict:
 
 
 def load_bread_catalog() -> List[Tuple[str, int]]:
-    """Загрузка каталога хлеба из CSV-подобного формата с валидацией"""
+    """Загрузка каталога из bread.txt с защитой от ошибок"""
     if not os.path.exists(BREAD_FILE):
         logger.warning(f"Файл {BREAD_FILE} не найден. Создаю пример...")
         with open(BREAD_FILE, "w", encoding="utf-8") as f:
-            f.write("# Название;Цена_в_рублях\nКамут на закваске;450\nРжаной с тмином;380\n")
+            f.write("Камут на закваске;450\nРжаной с тмином;380\n")
         return [("Камут на закваске", 450), ("Ржаной с тмином", 380)]
 
     catalog = []
@@ -96,7 +82,6 @@ def load_bread_catalog() -> List[Tuple[str, int]]:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-
                 if ";" not in line:
                     logger.warning(f"{BREAD_FILE}:{line_num} — пропущена строка без ';': {line}")
                     continue
@@ -105,9 +90,8 @@ def load_bread_catalog() -> List[Tuple[str, int]]:
                 name = name.strip()
                 price_str = price_str.strip()
 
-                # Валидация
                 if len(name) == 0 or len(name) > 64:
-                    logger.warning(f"{BREAD_FILE}:{line_num} — название должно быть 1-64 символа: '{name}'")
+                    logger.warning(f"{BREAD_FILE}:{line_num} — название слишком длинное: '{name}'")
                     continue
                 if not price_str.isdigit() or int(price_str) <= 0:
                     logger.warning(f"{BREAD_FILE}:{line_num} — некорректная цена: '{price_str}'")
@@ -116,10 +100,9 @@ def load_bread_catalog() -> List[Tuple[str, int]]:
                 catalog.append((name, int(price_str)))
 
         if not catalog:
-            logger.warning(f"Каталог {BREAD_FILE} пуст или содержит только ошибки. Использую пример.")
+            logger.warning(f"{BREAD_FILE} пуст. Использую пример.")
             return [("Камут на закваске", 450), ("Ржаной с тмином", 380)]
 
-        logger.info(f"Загружено {len(catalog)} позиций хлеба")
         return catalog
 
     except Exception as e:
@@ -128,69 +111,37 @@ def load_bread_catalog() -> List[Tuple[str, int]]:
 
 
 def load_slots() -> Dict[str, Dict[str, int]]:
-    """Загрузка слотов из JSON с валидацией дат"""
+    """Загрузка слотов (автогенерация при отсутствии файла)"""
     if not os.path.exists(SLOTS_FILE):
-        logger.info(f"Файл {SLOTS_FILE} не найден — создаю пустой")
         save_slots({})
         return {}
 
     try:
         with open(SLOTS_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+            slots = json.load(f)
 
-        slots = {}
+        # Очистка от прошедших дат
         today = date.today().isoformat()
-        for date_str, data in raw.items():
-            # Валидация формата даты
-            try:
-                datetime.strptime(date_str, "%Y-%m-%d")
-            except ValueError:
-                logger.warning(f"Пропущена некорректная дата в слотах: {date_str}")
-                continue
+        return {d: v for d, v in slots.items() if d >= today and isinstance(v, dict)}
 
-            # Пропускаем прошедшие даты
-            if date_str < today:
-                continue
-
-            # Валидация структуры
-            if not isinstance(data, dict) or "total" not in data or "booked" not in data:
-                logger.warning(f"Пропущен слот {date_str} с некорректной структурой")
-                continue
-
-            total = int(data.get("total", 0))
-            booked = int(data.get("booked", 0))
-            if total < 0 or booked < 0 or booked > total:
-                logger.warning(f"Пропущен слот {date_str} с некорректными числами (total={total}, booked={booked})")
-                continue
-
-            slots[date_str] = {"total": total, "booked": booked}
-
-        return slots
-
-    except json.JSONDecodeError as e:
-        logger.error(f"Ошибка парсинга {SLOTS_FILE}: {e}. Использую пустые слоты.")
-        return {}
     except Exception as e:
         logger.error(f"Ошибка загрузки {SLOTS_FILE}: {e}")
         return {}
 
 
 def save_slots(slots: Dict[str, Dict[str, int]]):
-    """Сохранение слотов в JSON"""
+    """Сохранение слотов"""
     try:
-        # Очистка от устаревших дат
         today = date.today().isoformat()
         slots = {d: v for d, v in slots.items() if d >= today}
-
         with open(SLOTS_FILE, "w", encoding="utf-8") as f:
             json.dump(slots, f, ensure_ascii=False, indent=2)
-        logger.debug(f"Сохранено {len(slots)} слотов")
     except Exception as e:
         logger.error(f"Ошибка сохранения {SLOTS_FILE}: {e}")
 
 
 def load_orders() -> Dict[str, dict]:
-    """Загрузка заказов из JSON"""
+    """Загрузка заказов (автогенерация при отсутствии файла)"""
     if not os.path.exists(ORDERS_FILE):
         return {}
 
@@ -203,7 +154,7 @@ def load_orders() -> Dict[str, dict]:
 
 
 def save_orders(orders: Dict[str, dict]):
-    """Сохранение заказов в JSON"""
+    """Сохранение заказов"""
     try:
         with open(ORDERS_FILE, "w", encoding="utf-8") as f:
             json.dump(orders, f, ensure_ascii=False, indent=2)
@@ -218,47 +169,65 @@ class UserStates(StatesGroup):
     choosing_bread = State()
     entering_quantity = State()
     in_cart = State()
-    changing_quantity_select_bread = State()
-    changing_quantity_enter_new = State()
+    changing_quantity_select = State()
+    changing_quantity_enter = State()
 
 
 class AdminStates(StatesGroup):
-    adding_slots_date = State()
-    adding_slots_count = State()
+    adding_slot_date = State()
+    adding_slot_count = State()
     editing_slot_count = State()
 
 
 # ==================== ХЕЛПЕРЫ ====================
 
+def parse_european_date(date_str: str) -> str:
+    """Преобразует дд-мм-гггг или дд.мм.гггг в ГГГГ-ММ-ДД"""
+    date_str = date_str.strip().replace("/", ".").replace("-", ".")
+    for fmt in ("%d.%m.%Y", "%d.%m.%y"):
+        try:
+            return datetime.strptime(date_str, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError(f"Неверный формат даты: {date_str}. Используйте дд.мм.гггг")
+
+
+def format_date_for_user(date_iso: str) -> str:
+    """Преобразует ГГГГ-ММ-ДД в дд.мм.гггг для пользователя"""
+    try:
+        d = datetime.strptime(date_iso, "%Y-%m-%d")
+        return d.strftime("%d.%m.%Y")
+    except:
+        return date_iso
+
+
 def get_available_dates() -> List[str]:
-    """Получить список доступных дат с местами (только будущие)"""
+    """Список доступных дат с местами (только будущие)"""
     slots = load_slots()
     today = date.today().isoformat()
-    available = [
+    return sorted([
         d for d, s in slots.items()
-        if d >= today and s["booked"] < s["total"]
-    ]
-    return sorted(available)[:10]  # Не более 10 ближайших дат
+        if d >= today and s.get("booked", 0) < s.get("total", 0)
+    ])[:10]
 
 
-def get_cart_text(cart: Dict[str, int], date: str) -> str:
-    """Форматирование корзины в красивый текст"""
-    slots = load_slots()
-    slot = slots.get(date, {"total": 0, "booked": 0})
+def get_cart_text(cart: Dict[str, int], date_iso: str) -> str:
+    """Текст корзины для пользователя"""
+    slots = load_slots().get(date_iso, {"total": 0, "booked": 0})
     bread_catalog = {name: price for name, price in load_bread_catalog()}
 
-    lines = [
-        f"🍞 <b>Ваш заказ на {date}</b>",
-        f"Свободно мест: <b>{slot['total'] - slot['booked']}</b> из {slot['total']}\n"
-    ]
+    lines = [f"🍞 <b>Ваш заказ на {format_date_for_user(date_iso)}</b>", ""]
 
-    total_price = 0
-    for bread_name, qty in sorted(cart.items()):
+    total = 0
+    for bread_name, qty in cart.items():
         price = bread_catalog.get(bread_name, 0)
-        lines.append(f"• {bread_name} × {qty} = {price * qty} ₽")
-        total_price += price * qty
+        lines.append(f"• {bread_name} — {price} ₽ × {qty} шт = {price * qty} ₽")
+        total += price * qty
 
-    lines.append(f"\n<b>Итого: {total_price} ₽</b>")
+    free = slots["total"] - slots["booked"]
+    lines.append(f"\nСвободно мест: {free} из {slots['total']}")
+    lines.append(f"<b>Итого: {total} ₽</b>")
+
     return "\n".join(lines)
 
 
@@ -266,18 +235,6 @@ def generate_order_id(user_id: int) -> str:
     """Генерация уникального ID заказа"""
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     return f"ORD{user_id}{timestamp}"
-
-
-def get_user_display_name(user: User) -> str:
-    """Получить отображаемое имя пользователя"""
-    if user.username:
-        return f"@{user.username}"
-    elif user.first_name and user.last_name:
-        return f"{user.first_name} {user.last_name}"
-    elif user.first_name:
-        return user.first_name
-    else:
-        return f"ID{user.id}"
 
 
 # ==================== ОСНОВНОЙ КОД БОТА ====================
@@ -288,38 +245,39 @@ storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
 router = Router()
 admin_ids = set(config["ADMIN_IDS"])
-admin_group_id = config.get("ADMIN_GROUP_ID")
 
 
-# Middleware: проверка админа
 def is_admin(user_id: int) -> bool:
     return user_id in admin_ids
 
 
-# ==================== ПОЛЬЗОВАТЕЛЬСКИЕ КОМАНДЫ ====================
+# ==================== ПОЛЬЗОВАТЕЛЬСКИЙ ИНТЕРФЕЙС ====================
 
 @router.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    available_dates = get_available_dates()
+    dates = get_available_dates()
 
-    if not available_dates:
+    if not dates:
         await message.answer(
-            "🕗 К сожалению, сейчас нет свободных дат для заказа.\n"
-            "Загляните позже или напишите администратору пекарни."
+            "🕗 Пока нет свободных дат для заказа.\n"
+            "Загляните позже или напишите пекарю."
         )
         return
 
     kb = InlineKeyboardBuilder()
     slots = load_slots()
-    for date_str in available_dates:
-        slot = slots[date_str]
+    for date_iso in dates:
+        slot = slots[date_iso]
         free = slot["total"] - slot["booked"]
-        kb.button(text=f"{date_str} ({free} мест)", callback_data=f"date_{date_str}")
+        kb.button(
+            text=f"{format_date_for_user(date_iso)} ({free} мест)",
+            callback_data=f"date_{date_iso}"
+        )
     kb.adjust(1)
 
     await message.answer(
-        "👋 Здравствуйте! Это домашняя пекарня на закваске.\n\n"
+        "👋 Здравствуйте! Это домашняя пекарня на закваске.\n"
         "Выберите дату получения хлеба:",
         reply_markup=kb.as_markup()
     )
@@ -328,39 +286,36 @@ async def cmd_start(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("date_"))
 async def choose_date(callback: CallbackQuery, state: FSMContext):
-    date_str = callback.data.split("_", 1)[1]
+    date_iso = callback.data.split("_", 1)[1]
     slots = load_slots()
 
-    if date_str not in slots or slots[date_str]["booked"] >= slots[date_str]["total"]:
+    if date_iso not in slots or slots[date_iso]["booked"] >= slots[date_iso]["total"]:
         await callback.answer("❌ На эту дату нет свободных мест", show_alert=True)
         return
 
-    await state.update_data(chosen_date=date_str, cart={})
+    await state.update_data(chosen_date=date_iso, cart={})
     await show_bread_menu(callback.message, state)
     await callback.answer()
 
 
 async def show_bread_menu(message: Message, state: FSMContext):
     data = await state.get_data()
-    date_str = data.get("chosen_date", "неизвестная дата")
+    date_iso = data.get("chosen_date", "")
 
     kb = InlineKeyboardBuilder()
-    for name, _ in load_bread_catalog():
-        kb.button(text=name, callback_data=f"bread_{name}")
-    kb.button(text="⬅️ Вернуться к датам", callback_data="back_to_dates")
+    for name, price in load_bread_catalog():
+        kb.button(text=f"{name} — {price} ₽", callback_data=f"bread_{name}")
+    kb.button(text="⬅️ Вернуться к выбору даты", callback_data="back_to_dates")
     kb.adjust(1)
 
-    text = f"Выберите хлеб для заказа на {date_str}:"
+    text = f"Выберите хлеб для заказа на {format_date_for_user(date_iso)}:"
     try:
         if isinstance(message, CallbackQuery):
             await message.message.edit_text(text, reply_markup=kb.as_markup())
         else:
             await message.answer(text, reply_markup=kb.as_markup())
     except TelegramBadRequest:
-        if isinstance(message, CallbackQuery):
-            await message.message.answer(text, reply_markup=kb.as_markup())
-        else:
-            await message.answer(text, reply_markup=kb.as_markup())
+        await message.answer(text, reply_markup=kb.as_markup())
 
     await state.set_state(UserStates.choosing_bread)
 
@@ -374,13 +329,11 @@ async def back_to_dates(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("bread_"))
 async def choose_bread(callback: CallbackQuery, state: FSMContext):
     bread_name = callback.data.split("_", 1)[1]
-    data = await state.get_data()
-    cart = data.get("cart", {})
+    await state.update_data(selected_bread=bread_name)
 
-    await state.update_data(selected_bread=bread_name, cart=cart)
     await callback.message.edit_text(
         f"Сколько буханок «{bread_name}» хотите заказать?\n"
-        "Введите число (максимум 6 штук одного вида):"
+        "Введите число:"
     )
     await state.set_state(UserStates.entering_quantity)
     await callback.answer()
@@ -390,39 +343,36 @@ async def choose_bread(callback: CallbackQuery, state: FSMContext):
 async def process_quantity(message: Message, state: FSMContext):
     data = await state.get_data()
     bread_name = data.get("selected_bread")
-    date_str = data.get("chosen_date")
+    date_iso = data.get("chosen_date")
     cart = data.get("cart", {})
 
-    if not bread_name or not date_str:
-        await message.answer("❌ Ошибка: потеряны данные заказа. Начните заново /start")
+    if not bread_name or not date_iso:
+        await message.answer("❌ Ошибка данных. Начните заново /start")
         await state.clear()
         return
 
-    # Валидация количества
     if not message.text or not message.text.isdigit():
-        await message.answer("Пожалуйста, введите число цифрами (например: 2)")
+        await message.answer("Пожалуйста, введите число цифрами:")
         return
 
     qty = int(message.text)
     if qty <= 0:
-        await message.answer("Количество должно быть больше 0. Сколько буханок хотите?")
-        return
-    if qty > 6:
-        await message.answer("Максимум 6 буханок одного вида за заказ. Укажите меньшее количество:")
+        await message.answer("Количество должно быть больше 0. Сколько буханок?")
         return
 
-    # Проверка свободных мест в слоте
+    # Проверка свободных мест
     slots = load_slots()
-    slot = slots.get(date_str, {"total": 0, "booked": 0})
+    slot = slots.get(date_iso, {"total": 0, "booked": 0})
     current_booked = slot["booked"]
     cart_total = sum(cart.values())
-    new_total = cart_total - cart.get(bread_name, 0) + qty
+    old_qty = cart.get(bread_name, 0)
+    new_total = cart_total - old_qty + qty
 
     if new_total > slot["total"] - current_booked:
         free = slot["total"] - current_booked
         await message.answer(
-            f"❌ На {date_str} доступно только {free} свободных мест.\n"
-            f"Ваш текущий заказ займёт {new_total} мест. Укажите меньшее количество:"
+            f"❌ На {format_date_for_user(date_iso)} доступно только {free} свободных мест.\n"
+            f"Ваш заказ займёт {new_total} мест. Укажите меньшее количество:"
         )
         return
 
@@ -435,31 +385,27 @@ async def process_quantity(message: Message, state: FSMContext):
 async def show_cart(message: Message, state: FSMContext):
     data = await state.get_data()
     cart = data.get("cart", {})
-    date_str = data.get("chosen_date")
+    date_iso = data.get("chosen_date")
 
-    if not cart or not date_str:
-        await message.answer("Корзина пуста. Выберите хлеб для заказа.")
+    if not cart or not date_iso:
+        await message.answer("Корзина пуста.")
         await show_bread_menu(message, state)
         return
 
     kb = InlineKeyboardBuilder()
     kb.button(text="➕ Добавить хлеб", callback_data="cart_add_bread")
-    kb.button(text="✏️ Изменить количество", callback_data="cart_change_qty")
-    kb.button(text="❌ Отменить заказ", callback_data="cart_cancel")
+    kb.button(text="✏️ Изменить заказ", callback_data="cart_change_menu")
     kb.button(text="✅ Готово", callback_data="cart_confirm")
-    kb.adjust(2, 2)
+    kb.adjust(1)
 
-    text = get_cart_text(cart, date_str)
+    text = get_cart_text(cart, date_iso)
     try:
         if isinstance(message, CallbackQuery):
             await message.message.edit_text(text, reply_markup=kb.as_markup(), parse_mode=ParseMode.HTML)
         else:
             await message.answer(text, reply_markup=kb.as_markup(), parse_mode=ParseMode.HTML)
     except TelegramBadRequest:
-        if isinstance(message, CallbackQuery):
-            await message.message.answer(text, reply_markup=kb.as_markup(), parse_mode=ParseMode.HTML)
-        else:
-            await message.answer(text, reply_markup=kb.as_markup(), parse_mode=ParseMode.HTML)
+        await message.answer(text, reply_markup=kb.as_markup(), parse_mode=ParseMode.HTML)
 
     await state.set_state(UserStates.in_cart)
 
@@ -467,6 +413,21 @@ async def show_cart(message: Message, state: FSMContext):
 @router.callback_query(F.data == "cart_add_bread")
 async def cart_add_bread(callback: CallbackQuery, state: FSMContext):
     await show_bread_menu(callback.message, state)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "cart_change_menu")
+async def cart_change_menu(callback: CallbackQuery, state: FSMContext):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔄 Изменить количество", callback_data="cart_change_qty")
+    kb.button(text="❌ Отмена", callback_data="cart_cancel_order")
+    kb.button(text="⬅️ Назад в корзину", callback_data="back_to_cart")
+    kb.adjust(1)
+
+    await callback.message.edit_text(
+        "Выберите действие:",
+        reply_markup=kb.as_markup()
+    )
     await callback.answer()
 
 
@@ -481,48 +442,43 @@ async def cart_change_qty_start(callback: CallbackQuery, state: FSMContext):
 
     kb = InlineKeyboardBuilder()
     for bread_name in cart.keys():
-        kb.button(text=f"{bread_name} ({cart[bread_name]} шт)", callback_data=f"changeqty_{bread_name}")
-    kb.button(text="⬅️ Назад в корзину", callback_data="back_to_cart")
+        kb.button(text=bread_name, callback_data=f"changeqty_{bread_name}")
+    kb.button(text="⬅️ Назад", callback_data="cart_change_menu")
     kb.adjust(1)
 
     await callback.message.edit_text(
         "Выберите хлеб, количество которого хотите изменить:",
         reply_markup=kb.as_markup()
     )
-    await state.set_state(UserStates.changing_quantity_select_bread)
+    await state.set_state(UserStates.changing_quantity_select)
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("changeqty_"))
-async def cart_change_qty_select_bread(callback: CallbackQuery, state: FSMContext):
+async def cart_change_qty_select(callback: CallbackQuery, state: FSMContext):
     bread_name = callback.data.split("_", 1)[1]
     await state.update_data(changing_bread=bread_name)
 
-    data = await state.get_data()
-    current_qty = data["cart"].get(bread_name, 1)
-
     await callback.message.edit_text(
         f"Укажите новое количество для «{bread_name}»:\n"
-        f"Текущее: {current_qty} шт.\n"
-        f"Введите 0, чтобы удалить из заказа:"
+        f"(0 — чтобы удалить из заказа)"
     )
-    await state.set_state(UserStates.changing_quantity_enter_new)
+    await state.set_state(UserStates.changing_quantity_enter)
     await callback.answer()
 
 
-@router.message(UserStates.changing_quantity_enter_new)
-async def cart_change_qty_enter_new(message: Message, state: FSMContext):
+@router.message(UserStates.changing_quantity_enter)
+async def cart_change_qty_enter(message: Message, state: FSMContext):
     data = await state.get_data()
     bread_name = data.get("changing_bread")
-    date_str = data.get("chosen_date")
+    date_iso = data.get("chosen_date")
     cart = data.get("cart", {})
 
-    if not bread_name or not date_str:
-        await message.answer("❌ Ошибка данных. Вернитесь в корзину.")
+    if not bread_name or not date_iso:
+        await message.answer("❌ Ошибка данных.")
         await show_cart(message, state)
         return
 
-    # Валидация
     if not message.text or not message.text.isdigit():
         await message.answer("Введите число цифрами:")
         return
@@ -531,13 +487,10 @@ async def cart_change_qty_enter_new(message: Message, state: FSMContext):
     if new_qty < 0:
         await message.answer("Количество не может быть отрицательным. Введите 0 для удаления:")
         return
-    if new_qty > 6:
-        await message.answer("Максимум 6 буханок одного вида. Укажите меньшее количество:")
-        return
 
-    # Проверка свободных мест
+    # Проверка мест
     slots = load_slots()
-    slot = slots.get(date_str, {"total": 0, "booked": 0})
+    slot = slots.get(date_iso, {"total": 0, "booked": 0})
     current_booked = slot["booked"]
     cart_total = sum(cart.values())
     old_qty = cart.get(bread_name, 0)
@@ -546,7 +499,7 @@ async def cart_change_qty_enter_new(message: Message, state: FSMContext):
     if new_total > slot["total"] - current_booked:
         free = slot["total"] - current_booked
         await message.answer(
-            f"❌ На {date_str} доступно только {free} свободных мест.\n"
+            f"❌ На {format_date_for_user(date_iso)} доступно только {free} мест.\n"
             f"Ваш заказ займёт {new_total} мест. Укажите меньшее количество:"
         )
         return
@@ -557,9 +510,8 @@ async def cart_change_qty_enter_new(message: Message, state: FSMContext):
     else:
         cart[bread_name] = new_qty
 
-    # Если корзина пуста — возврат к выбору даты
     if not cart:
-        await message.answer("Корзина пуста. Выберите дату для заказа:")
+        await message.answer("Корзина пуста. Выберите дату:")
         await state.clear()
         await cmd_start(message, state)
         return
@@ -568,17 +520,17 @@ async def cart_change_qty_enter_new(message: Message, state: FSMContext):
     await show_cart(message, state)
 
 
-@router.callback_query(F.data == "back_to_cart")
-async def back_to_cart(callback: CallbackQuery, state: FSMContext):
-    await show_cart(callback.message, state)
-    await callback.answer()
-
-
-@router.callback_query(F.data == "cart_cancel")
-async def cart_cancel(callback: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data == "cart_cancel_order")
+async def cart_cancel_order(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text("❌ Заказ отменён")
     await cmd_start(callback.message, state)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "back_to_cart")
+async def back_to_cart(callback: CallbackQuery, state: FSMContext):
+    await show_cart(callback.message, state)
     await callback.answer()
 
 
@@ -586,18 +538,18 @@ async def cart_cancel(callback: CallbackQuery, state: FSMContext):
 async def cart_confirm(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     cart = data.get("cart", {})
-    date_str = data.get("chosen_date")
+    date_iso = data.get("chosen_date")
     user = callback.from_user
 
-    if not cart or not date_str:
+    if not cart or not date_iso:
         await callback.answer("Корзина пуста", show_alert=True)
         return
 
-    # Финальная проверка мест
+    # Финальная проверка
     slots = load_slots()
-    slot = slots.get(date_str)
+    slot = slots.get(date_iso)
     if not slot or sum(cart.values()) > slot["total"] - slot["booked"]:
-        await callback.answer("❌ Нет свободных мест. Обновите страницу", show_alert=True)
+        await callback.answer("❌ Нет свободных мест", show_alert=True)
         await cmd_start(callback.message, state)
         return
 
@@ -612,14 +564,15 @@ async def cart_confirm(callback: CallbackQuery, state: FSMContext):
         "username": user.username,
         "first_name": user.first_name,
         "last_name": user.last_name,
-        "date": date_str,
+        "date": date_iso,
         "cart": cart,
         "total_price": total_price,
         "created_at": datetime.now().isoformat(),
-        "status": "pending"  # pending, confirmed, cancelled
+        "status": "pending",
+        "chat_id": callback.message.chat.id  # Для отправки уведомлений
     }
 
-    # Сохранение заказа
+    # Сохранение
     orders = load_orders()
     orders[order_id] = order
     save_orders(orders)
@@ -632,12 +585,10 @@ async def cart_confirm(callback: CallbackQuery, state: FSMContext):
 
     # Уведомление пользователя
     await callback.message.edit_text(
-        f"✅ Заказ #{order_id} принят!\n"
-        f"Дата получения: {date_str}\n"
-        f"Состав заказа:\n" +
-        "\n".join(f"• {name} × {qty}" for name, qty in cart.items()) +
-        f"\n\nИтого: {total_price} ₽\n\n"
-        "Ожидайте подтверждения от пекаря. Обычно это занимает до 2 часов."
+        f"🙏 Спасибо за заказ #{order_id}!\n"
+        f"Дата получения: {format_date_for_user(date_iso)}\n\n"
+        "Ваш заказ передан пекарю. Обычно подтверждение приходит в течение 2 часов. "
+        "Следите за уведомлениями от бота! 🍞"
     )
 
     # Уведомление админа
@@ -646,23 +597,24 @@ async def cart_confirm(callback: CallbackQuery, state: FSMContext):
 
 
 async def notify_admin_new_order(order: dict):
-    """Отправка уведомления админу о новом заказе"""
-    user_display = f"@{order['username']}" if order[
-        'username'] else f"{order['first_name'] or ''} {order['last_name'] or ''}".strip() or f"ID{order['user_id']}"
-
-    bread_catalog = {name: price for name, price in load_bread_catalog()}
-    cart_text = "\n".join(
-        f"• {name} × {qty} = {bread_catalog.get(name, 0) * qty} ₽"
-        for name, qty in order["cart"].items()
+    """Отправка заказа админу/в группу"""
+    user_display = f"@{order['username']}" if order['username'] else (
+            f"{order['first_name'] or ''} {order['last_name'] or ''}".strip() or f"ID{order['user_id']}"
     )
 
+    bread_catalog = {name: price for name, price in load_bread_catalog()}
+    cart_lines = []
+    for name, qty in order["cart"].items():
+        price = bread_catalog.get(name, 0)
+        cart_lines.append(f"• {name} — {price} ₽ × {qty} шт = {price * qty} ₽")
+
     text = (
-        f"🆕 <b>Новый заказ #{order['order_id']}</b>\n\n"
-        f"Пользователь: {user_display}\n"
-        f"Дата получения: {order['date']}\n"
-        f"Время заказа: {datetime.fromisoformat(order['created_at']).strftime('%d.%m %H:%M')}\n\n"
-        f"Состав:\n{cart_text}\n\n"
-        f"<b>Итого: {order['total_price']} ₽</b>"
+            f"🆕 <b>Новый заказ #{order['order_id']}</b>\n\n"
+            f"Пользователь: {user_display}\n"
+            f"Время заказа: {datetime.fromisoformat(order['created_at']).strftime('%d.%m.%Y %H:%M')}\n"
+            f"Дата получения: {format_date_for_user(order['date'])}\n\n"
+            f"Состав заказа:\n" + "\n".join(cart_lines) + f"\n\n"
+                                                          f"<b>Итого: {order['total_price']} ₽</b>"
     )
 
     kb = InlineKeyboardBuilder()
@@ -670,20 +622,31 @@ async def notify_admin_new_order(order: dict):
     kb.button(text="❌ Отменить", callback_data=f"admin_cancel_{order['order_id']}")
     kb.adjust(2)
 
-    targets = list(admin_ids)
-    if admin_group_id:
-        targets.append(admin_group_id)
-
-    for target in targets:
+    # Отправка всем админам + в группу (если бот там есть)
+    sent = False
+    for admin_id in admin_ids:
         try:
             await bot.send_message(
-                chat_id=target,
+                chat_id=admin_id,
+                text=text,
+                reply_markup=kb.as_markup(),
+                parse_mode=ParseMode.HTML
+            )
+            sent = True
+        except Exception as e:
+            logger.warning(f"Не удалось отправить админу {admin_id}: {e}")
+
+    # Попытка отправить в группу (если бот добавлен)
+    if not sent:
+        try:
+            await bot.send_message(
+                chat_id=order["chat_id"],
                 text=text,
                 reply_markup=kb.as_markup(),
                 parse_mode=ParseMode.HTML
             )
         except Exception as e:
-            logger.warning(f"Не удалось отправить уведомление админу {target}: {e}")
+            logger.warning(f"Не удалось отправить в чат {order['chat_id']}: {e}")
 
 
 # ==================== АДМИН-ИНТЕРФЕЙС ====================
@@ -691,16 +654,16 @@ async def notify_admin_new_order(order: dict):
 @router.message(Command("admin"))
 async def cmd_admin(message: Message):
     if not is_admin(message.from_user.id):
-        await message.answer("🔒 У вас нет прав администратора")
+        await message.answer("🔒 Только для администраторов пекарни")
         return
 
     kb = InlineKeyboardBuilder()
     kb.button(text="➕ Добавить слоты", callback_data="admin_add_slots")
-    kb.button(text="📋 Список слотов", callback_data="admin_list_slots")
+    kb.button(text="📋 Активные слоты", callback_data="admin_list_slots")
     kb.adjust(1)
 
     await message.answer(
-        "🛠 <b>Панель администратора</b>\n"
+        "👩‍🍳 <b>Панель пекаря</b>\n"
         "Выберите действие:",
         reply_markup=kb.as_markup(),
         parse_mode=ParseMode.HTML
@@ -714,42 +677,43 @@ async def admin_add_slots_date(callback: CallbackQuery, state: FSMContext):
         return
 
     await callback.message.edit_text(
-        "📅 Укажите дату слота в формате ГГГГ-ММ-ДД\n"
-        "Например: 2026-02-25"
+        "📅 Укажите дату в формате <b>дд.мм.гггг</b>\n"
+        "Пример: 25.02.2026"
     )
-    await state.set_state(AdminStates.adding_slots_date)
+    await state.set_state(AdminStates.adding_slot_date)
     await callback.answer()
 
 
-@router.message(AdminStates.adding_slots_date)
+@router.message(AdminStates.adding_slot_date)
 async def admin_add_slots_date_process(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         await message.answer("Нет доступа")
         await state.clear()
         return
 
-    date_str = message.text.strip()
-
-    # Валидация даты
     try:
-        date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
-        today = date.today()
-        if date_obj < today:
+        date_iso = parse_european_date(message.text)
+        date_obj = datetime.strptime(date_iso, "%Y-%m-%d").date()
+
+        if date_obj < date.today():
             await message.answer("Дата не может быть в прошлом. Укажите дату:")
             return
-        if (date_obj - today).days > 90:
+        if (date_obj - date.today()).days > 90:
             await message.answer("Максимум 90 дней вперёд. Укажите дату:")
             return
-    except ValueError:
-        await message.answer("Неверный формат даты. Укажите ГГГГ-ММ-ДД:")
-        return
 
-    await state.update_data(slot_date=date_str)
-    await message.answer(f"Хорошо, дата: {date_str}\nСколько мест доступно в этот день?")
-    await state.set_state(AdminStates.adding_slots_count)
+        await state.update_data(slot_date=date_iso)
+        await message.answer(
+            f"Хорошо, дата: {format_date_for_user(date_iso)}\n"
+            "Сколько мест сделать доступными?"
+        )
+        await state.set_state(AdminStates.adding_slot_count)
+
+    except ValueError as e:
+        await message.answer(f"❌ {e}\nПопробуйте ещё раз (дд.мм.гггг):")
 
 
-@router.message(AdminStates.adding_slots_count)
+@router.message(AdminStates.adding_slot_count)
 async def admin_add_slots_count_process(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         await message.answer("Нет доступа")
@@ -762,33 +726,32 @@ async def admin_add_slots_count_process(message: Message, state: FSMContext):
 
     count = int(message.text)
     if count <= 0 or count > 100:
-        await message.answer("Количество должно быть от 1 до 100. Повторите:")
+        await message.answer("Количество должно быть от 1 до 100:")
         return
 
     data = await state.get_data()
-    date_str = data.get("slot_date")
+    date_iso = data.get("slot_date")
 
-    if not date_str:
+    if not date_iso:
         await message.answer("Ошибка: потеряна дата. Начните заново /admin")
         await state.clear()
         return
 
     # Сохранение слота
     slots = load_slots()
-    if date_str in slots:
-        slots[date_str]["total"] = count
+    if date_iso in slots:
+        slots[date_iso]["total"] = count
         action = "обновлён"
     else:
-        slots[date_str] = {"total": count, "booked": 0}
+        slots[date_iso] = {"total": count, "booked": 0}
         action = "создан"
 
     save_slots(slots)
     await state.clear()
 
     await message.answer(
-        f"✅ Слот на {date_str} {action}.\n"
-        f"Всего мест: {count}\n\n"
-        "Для управления слотами: /admin"
+        f"✅ Слот на {format_date_for_user(date_iso)} {action}.\n"
+        f"Доступно мест: {count}"
     )
 
 
@@ -806,14 +769,14 @@ async def admin_list_slots(callback: CallbackQuery):
     kb = InlineKeyboardBuilder()
     today = date.today().isoformat()
 
-    for date_str in sorted(slots.keys()):
-        if date_str < today:
+    for date_iso in sorted(slots.keys()):
+        if date_iso < today:
             continue
-        slot = slots[date_str]
+        slot = slots[date_iso]
         free = slot["total"] - slot["booked"]
         kb.button(
-            text=f"{date_str} ({free}/{slot['total']})",
-            callback_data=f"admin_slot_{date_str}"
+            text=f"{format_date_for_user(date_iso)} ({free}/{slot['total']})",
+            callback_data=f"admin_slot_{date_iso}"
         )
 
     kb.button(text="➕ Добавить слот", callback_data="admin_add_slots")
@@ -821,8 +784,7 @@ async def admin_list_slots(callback: CallbackQuery):
     kb.adjust(1)
 
     await callback.message.edit_text(
-        "📅 <b>Активные слоты</b>\n"
-        "Выберите слот для редактирования:",
+        "📅 <b>Активные слоты</b>",
         reply_markup=kb.as_markup(),
         parse_mode=ParseMode.HTML
     )
@@ -835,23 +797,23 @@ async def admin_edit_slot(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Нет доступа", show_alert=True)
         return
 
-    date_str = callback.data.split("_", 2)[2]
+    date_iso = callback.data.split("_", 2)[2]
     slots = load_slots()
-    slot = slots.get(date_str)
+    slot = slots.get(date_iso)
 
     if not slot:
         await callback.answer("Слот не найден", show_alert=True)
         return
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="✏️ Изменить количество", callback_data=f"admin_editcount_{date_str}")
-    kb.button(text="🗑️ Удалить слот", callback_data=f"admin_delete_{date_str}")
+    kb.button(text="✏️ Изменить количество", callback_data=f"admin_editcount_{date_iso}")
+    kb.button(text="🗑️ Удалить слот", callback_data=f"admin_delete_{date_iso}")
     kb.button(text="⬅️ Назад к списку", callback_data="admin_list_slots")
     kb.adjust(1)
 
     free = slot["total"] - slot["booked"]
     await callback.message.edit_text(
-        f"Слот на {date_str}:\n"
+        f"Слот на {format_date_for_user(date_iso)}:\n"
         f"Всего мест: {slot['total']}\n"
         f"Забронировано: {slot['booked']}\n"
         f"Свободно: {free}",
@@ -866,10 +828,12 @@ async def admin_edit_slot_count_start(callback: CallbackQuery, state: FSMContext
         await callback.answer("Нет доступа", show_alert=True)
         return
 
-    date_str = callback.data.split("_", 2)[2]
-    await state.update_data(editing_slot_date=date_str)
+    date_iso = callback.data.split("_", 2)[2]
+    await state.update_data(editing_slot_date=date_iso)
 
-    await callback.message.edit_text(f"Укажите новое количество мест для {date_str}:")
+    await callback.message.edit_text(
+        f"Укажите новое количество мест для {format_date_for_user(date_iso)}:"
+    )
     await state.set_state(AdminStates.editing_slot_count)
     await callback.answer()
 
@@ -891,16 +855,15 @@ async def admin_edit_slot_count_process(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    date_str = data.get("editing_slot_date")
+    date_iso = data.get("editing_slot_date")
 
     slots = load_slots()
-    slot = slots.get(date_str)
+    slot = slots.get(date_iso)
     if not slot:
         await message.answer("Ошибка: слот не найден")
         await state.clear()
         return
 
-    # Защита от уменьшения ниже забронированного
     if new_total < slot["booked"]:
         await message.answer(
             f"Нельзя уменьшить ниже {slot['booked']} — столько уже забронировано.\n"
@@ -912,7 +875,9 @@ async def admin_edit_slot_count_process(message: Message, state: FSMContext):
     save_slots(slots)
     await state.clear()
 
-    await message.answer(f"✅ Количество мест на {date_str} изменено на {new_total}")
+    await message.answer(
+        f"✅ Количество мест на {format_date_for_user(date_iso)} изменено на {new_total}"
+    )
 
 
 @router.callback_query(F.data.startswith("admin_delete_"))
@@ -921,14 +886,14 @@ async def admin_delete_slot(callback: CallbackQuery):
         await callback.answer("Нет доступа", show_alert=True)
         return
 
-    date_str = callback.data.split("_", 2)[2]
+    date_iso = callback.data.split("_", 2)[2]
     slots = load_slots()
 
-    if date_str not in slots:
+    if date_iso not in slots:
         await callback.answer("Слот не найден", show_alert=True)
         return
 
-    slot = slots[date_str]
+    slot = slots[date_iso]
     if slot["booked"] > 0:
         await callback.answer(
             f"Нельзя удалить слот с активными заказами ({slot['booked']} шт)!",
@@ -936,10 +901,12 @@ async def admin_delete_slot(callback: CallbackQuery):
         )
         return
 
-    del slots[date_str]
+    del slots[date_iso]
     save_slots(slots)
 
-    await callback.message.edit_text(f"✅ Слот на {date_str} удалён")
+    await callback.message.edit_text(
+        f"✅ Слот на {format_date_for_user(date_iso)} удалён"
+    )
     await callback.answer()
 
 
@@ -976,14 +943,17 @@ async def admin_confirm_order(callback: CallbackQuery):
     orders[order_id] = order
     save_orders(orders)
 
-    # Уведомление пользователя
+    # Уведомление пользователя (в духе мамы-пекаря)
     try:
         await bot.send_message(
             chat_id=order["user_id"],
             text=(
-                f"✅ Ваш заказ #{order_id} подтверждён!\n"
-                f"Дата получения: {order['date']}\n"
-                f"Приходите в указанное время. Приятного аппетита! 🍞"
+                    f"✨ Здравствуйте! Ваш заказ #{order_id} подтверждён!\n\n"
+                    f"Дата получения: {format_date_for_user(order['date'])}\n"
+                    f"Состав:\n" +
+                    "\n".join(f"• {name} × {qty}" for name, qty in order['cart'].items()) +
+                    f"\n\nПриходите в указанное время — хлеб будет тёплым и ароматным! 🍞\n"
+                    f"Спасибо, что выбираете нашу домашнюю пекарню!"
             )
         )
     except Exception as e:
@@ -991,18 +961,17 @@ async def admin_confirm_order(callback: CallbackQuery):
 
     # Обновление сообщения админа
     bread_catalog = {name: price for name, price in load_bread_catalog()}
-    cart_text = "\n".join(
-        f"• {name} × {qty} = {bread_catalog.get(name, 0) * qty} ₽"
+    cart_lines = [
+        f"• {name} — {bread_catalog.get(name, 0)} ₽ × {qty} шт"
         for name, qty in order["cart"].items()
-    )
+    ]
 
     await callback.message.edit_text(
         f"✅ <b>Заказ #{order_id} ПОДТВЕРЖДЁН</b>\n\n"
-        f"Пользователь: {get_user_display_name(callback.from_user)}\n"
-        f"Дата получения: {order['date']}\n"
-        f"Время заказа: {datetime.fromisoformat(order['created_at']).strftime('%d.%m %H:%M')}\n\n"
-        f"Состав:\n{cart_text}\n\n"
-        f"<b>Итого: {order['total_price']} ₽</b>",
+        f"Пользователь: {order.get('username', 'неизвестен')}\n"
+        f"Дата получения: {format_date_for_user(order['date'])}\n"
+        f"Состав:\n" + "\n".join(cart_lines) + f"\n\n"
+                                               f"<b>Итого: {order['total_price']} ₽</b>",
         parse_mode=ParseMode.HTML
     )
     await callback.answer("Заказ подтверждён ✅")
@@ -1028,26 +997,26 @@ async def admin_cancel_order(callback: CallbackQuery):
 
     # Отмена: освобождение мест
     slots = load_slots()
-    date_str = order["date"]
-    if date_str in slots:
-        slots[date_str]["booked"] = max(0, slots[date_str]["booked"] - sum(order["cart"].values()))
+    date_iso = order["date"]
+    if date_iso in slots:
+        slots[date_iso]["booked"] = max(0, slots[date_iso]["booked"] - sum(order["cart"].values()))
         save_slots(slots)
 
     # Обновление статуса
     order["status"] = "cancelled"
     order["cancelled_at"] = datetime.now().isoformat()
-    order["cancelled_by"] = callback.from_user.id
     orders[order_id] = order
     save_orders(orders)
 
-    # Уведомление пользователя
+    # Уведомление пользователя (в духе мамы-пекаря)
     try:
         await bot.send_message(
             chat_id=order["user_id"],
             text=(
-                f"❌ Ваш заказ #{order_id} отменён администратором.\n"
-                f"Дата: {order['date']}\n"
-                f"Если это ошибка — напишите пекарю."
+                f"🙏 Здравствуйте! К сожалению, заказ #{order_id} на "
+                f"{format_date_for_user(order['date'])} отменён.\n\n"
+                "Возможно, не хватило ингредиентов или возникли технические сложности. "
+                "Пожалуйста, выберите другую дату — я буду рада вас угостить свежим хлебом! 🍞"
             )
         )
     except Exception as e:
@@ -1055,18 +1024,17 @@ async def admin_cancel_order(callback: CallbackQuery):
 
     # Обновление сообщения админа
     bread_catalog = {name: price for name, price in load_bread_catalog()}
-    cart_text = "\n".join(
-        f"• {name} × {qty} = {bread_catalog.get(name, 0) * qty} ₽"
+    cart_lines = [
+        f"• {name} — {bread_catalog.get(name, 0)} ₽ × {qty} шт"
         for name, qty in order["cart"].items()
-    )
+    ]
 
     await callback.message.edit_text(
         f"❌ <b>Заказ #{order_id} ОТМЕНЁН</b>\n\n"
-        f"Пользователь: {get_user_display_name(callback.from_user)}\n"
-        f"Дата получения: {order['date']}\n"
-        f"Время заказа: {datetime.fromisoformat(order['created_at']).strftime('%d.%m %H:%M')}\n\n"
-        f"Состав:\n{cart_text}\n\n"
-        f"<b>Итого: {order['total_price']} ₽</b>",
+        f"Пользователь: {order.get('username', 'неизвестен')}\n"
+        f"Дата получения: {format_date_for_user(order['date'])}\n"
+        f"Состав:\n" + "\n".join(cart_lines) + f"\n\n"
+                                               f"<b>Итого: {order['total_price']} ₽</b>",
         parse_mode=ParseMode.HTML
     )
     await callback.answer("Заказ отменён ❌")
@@ -1076,7 +1044,7 @@ async def admin_cancel_order(callback: CallbackQuery):
 
 async def main():
     dp.include_router(router)
-    logger.info("✅ Бот запущен и готов принимать заказы!")
+    logger.info("✅ Бот запущен! Для админки: /admin")
     await dp.start_polling(bot)
 
 
